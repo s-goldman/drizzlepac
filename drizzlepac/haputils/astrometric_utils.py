@@ -139,6 +139,11 @@ MAX_AREA_LIMIT = 1964
 # `create_astrometric_catalog`.
 #
 SUPPORTED_CATALOGS = {
+    'GAIADR4': {'RA': 'ra', 'RA_error': 'ra_error',
+                 'DEC': 'dec', 'DEC_error': 'dec_error',
+                 'pmra': 'pmra', 'pmra_error': 'pmra_error',
+                 'pmdec': 'pmdec', 'pmdec_error': 'pmdec_error',
+                 'mag': 'mag', 'objID': 'objID', 'epoch': 'epoch'},
     'GAIAEDR3': {'RA': 'ra', 'RA_error': 'ra_error',
                  'DEC': 'dec', 'DEC_error': 'dec_error',
                  'pmra': 'pmra', 'pmra_error': 'pmra_error',
@@ -218,7 +223,7 @@ Primary function for creating an astrometric reference catalog.
 """
 
 
-def create_astrometric_catalog(inputs, catalog="GAIAedr3", output="ref_cat.ecsv",
+def create_astrometric_catalog(inputs, catalog="GAIADR4", output="ref_cat.ecsv",
                                gaia_only=False, table_format="ascii.ecsv",
                                existing_wcs=None, num_sources=None,
                                use_footprint=False, full_catalog=False,
@@ -719,16 +724,10 @@ def compute_2d_background(imgarr, box_size, win_size,
         log.info("")
         log.info("Percentile in use: {}".format(percentile))
         try:
-            if PHOTUTILS_GE_3:
-                bkg = Background2D(imgarr, (box_size, box_size), filter_size=(win_size, win_size),
-                                   bkg_estimator=bkg_estimator(),
-                                   bkg_rms_estimator=rms_estimator(),
-                                   exclude_percentile=percentile)
-            else:  # bkgrms --> bkg_rms
-                bkg = Background2D(imgarr, (box_size, box_size), filter_size=(win_size, win_size),
-                                   bkg_estimator=bkg_estimator(),
-                                   bkgrms_estimator=rms_estimator(),
-                                   exclude_percentile=percentile)
+            bkg = Background2D(imgarr, (box_size, box_size), filter_size=(win_size, win_size),
+                               bkg_estimator=bkg_estimator(),
+                               bkgrms_estimator=rms_estimator(),
+                               exclude_percentile=percentile)
 
         except Exception:
             bkg = None
@@ -1305,7 +1304,7 @@ def extract_sources(img, dqmask=None, fwhm=3.0, kernel=None, photmode=None,
             norm = ImageNormalize(stretch=SqrtStretch())
         fig, ax = plt.subplots(2, 2, figsize=(8, 8))
         ax[0][0].imshow(imgarr, origin='lower', cmap='Greys_r', norm=norm, vmax=vmax)
-        ax[0][1].imshow(segm.data, origin='lower', cmap=segm.make_cmap(seed=12345))
+        ax[0][1].imshow(segm, origin='lower', cmap=segm.cmap(random_state=12345))
         ax[0][1].set_title('Segmentation Map')
         if not isinstance(segment_threshold, float):
             ax[1][1].imshow(segment_threshold, origin='lower')
@@ -1329,12 +1328,11 @@ def crclean_image(imgarr, segment_threshold, kernel, fwhm,
         segm = detect_sources(convolve(imgarr, kernel), segment_threshold,
                               npixels=source_box, connectivity=4)
 
+    n_sources = segm.n_labels if PHOTUTILS_GE_3 else segm.nlabels
+    log.debug("Detected {} sources of all types ".format(n_sources))
     if segm is None:
         log.info("No sources to identify as cosmic-rays!")
         return imgarr
-
-    n_sources = segm.n_labels if PHOTUTILS_GE_3 else segm.nlabels
-    log.debug("Detected {} sources of all types ".format(n_sources))
 
     if deblend:
         if PHOTUTILS_GE_3:
@@ -1399,10 +1397,7 @@ def classify_sources(catalog, fwhm, sources=None):
         semiminor_axis = catalog.semiminor_axis.to_value()  # (num_sources,)
     else:
         semiminor_axis = catalog.semiminor_sigma.to_value()  # (num_sources,)
-    elon = catalog.elongation  # (num_sources,)
-    if isinstance(elon, u.Quantity):
-        # photutils < 3.2 returns a dimensionless Quantity
-        elon = elon.value
+    elon = catalog.elongation.to_value()  # (num_sources,)
     # Determine how many sources we have.
     if sources is None:
         sources = (0, len(moments))
