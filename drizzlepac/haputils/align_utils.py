@@ -7,6 +7,7 @@ import warnings
 from packaging.version import Version
 
 from collections import OrderedDict
+from enum import IntFlag
 
 import numpy as np
 from scipy import ndimage
@@ -56,6 +57,21 @@ MIN_CATALOG_THRESHOLD = 3
 
 RMS_RA_COMMENT = "RMS in RA of WCS fit(mas)"
 RMS_DEC_COMMENT = "RMS in Dec of WCS fit(mas)"
+FITQUAL_COMMENT = "Fit flags; 0 = all evaluated checks passed"
+
+
+class FitQual(IntFlag):
+    """Failed fit checks recorded independently of the legacy fit quality."""
+
+    TOO_FEW_MATCHES = 1
+    LARGE_RADIAL_OFFSET = 2
+    LARGE_RMS = 4
+    INCONSISTENT_SHIFTS = 8
+    MAGNITUDES_NOT_CORRELATED = 16
+    FIT_FAILED = 32
+    NO_FIT_INFO = 64
+    BELOW_MIN_FIT_MATCHES = 128
+
 
 MSG_DATEFMT = '%Y%j%H%M%S'
 SPLUNK_MSG_FORMAT = '%(asctime)s %(levelname)s src=%(name)s- %(message)s'
@@ -1243,11 +1259,27 @@ def update_image_wcs_info(tweakwcs_output, headerlet_filenames=None, fit_label=N
         -------
         out_headerlet_list : dictionary
             a dictionary of the headerlet files created by this subroutine, keyed by flt/flc fits filename.
+
+        Notes
+        -----
+        FITQUAL in SCI and SIPWCS headers describes that chip's evaluated fit.
+        Exposure and headerlet primary headers contain the bitwise OR across
+        the exposure's chips. Each input fit must have been evaluated by
+        ``determine_fit_quality`` before being written.
         """
     out_headerlet_dict = {}
+    fitqual_by_image = {}
+    for item in tweakwcs_output:
+        fitqual_by_image.setdefault(item.meta['filename'], {})[item.meta['chip']] = (
+            item.meta['fit_info']['FITQUAL']
+        )
+
     for item in tweakwcs_output:
         image_name = item.meta['filename']
         chipnum = item.meta['chip']
+        exposure_fitqual = 0
+        for fitqual in fitqual_by_image[image_name].values():
+            exposure_fitqual |= fitqual
         hdulist = fits.open(image_name, mode='update')
         # start by insuring that the current version of STWCS and Astropy are recorded
         # in the header, not the versions used to create the previous WCS
@@ -1312,8 +1344,11 @@ def update_image_wcs_info(tweakwcs_output, headerlet_filenames=None, fit_label=N
         # update header with new WCS info
         sci_extn = sci_ext_dict["{}".format(item.meta['chip'])]
         hdr_name = "{}_{}-hlet.fits".format(image_name.rstrip("fits")[:-1], wcs_name)
-        updatehdr.update_wcs(hdulist, sci_extn, item.wcs, wcsname=wcs_name, reusename=True)
         info = item.meta['fit_info']
+        item.wcs.fitqual = info['FITQUAL']
+        updatehdr.update_wcs(hdulist, sci_extn, item.wcs, wcsname=wcs_name, reusename=True)
+        hdulist[0].header['FITQUAL'] = (exposure_fitqual, FITQUAL_COMMENT)
+        hdulist[sci_extn].header.set('FITQUAL', info['FITQUAL'], FITQUAL_COMMENT, after='WCSNAME')
         if info['catalog'] and info['catalog'] != '':
             # Explicitly report the RMS values in units of mas.
             rms_ra_val = info['RMS_RA'].mas if info['RMS_RA'] is not None else -1.0
@@ -1375,12 +1410,19 @@ def update_image_wcs_info(tweakwcs_output, headerlet_filenames=None, fit_label=N
         hdulist.flush()
         hdulist.close()
 
+        # All chips must be updated before saving and attaching the headerlet.
+        if chipnum != num_sci_ext:
+            continue
+
         # Create headerlet
         out_headerlet = headerlet.create_headerlet(image_name, hdrname=hdr_name, wcsname=wcs_name,
                                                    logging=False)
 
         # Update headerlet
         update_headerlet_phdu(item, out_headerlet)
+        out_headerlet[0].header['FITQUAL'] = (exposure_fitqual, FITQUAL_COMMENT)
+        for chip, fitqual in fitqual_by_image[image_name].items():
+            out_headerlet['SIPWCS', chip].header['FITQUAL'] = (fitqual, FITQUAL_COMMENT)
 
         # Write headerlet
         if headerlet_filenames:
@@ -1417,6 +1459,7 @@ def update_headerlet_phdu(tweakwcs_item, headerlet):
 
     # Get the data to be used as values for FITS keywords
     info = tweakwcs_item.meta['fit_info']
+    headerlet[0].header['FITQUAL'] = (info['FITQUAL'], FITQUAL_COMMENT)
     if 'nmatches' in info:
         rms_ra = info['RMS_RA'].value if info['RMS_RA'] is not None else -1.0
         rms_dec = info['RMS_DEC'].value if info['RMS_RA'] is not None else -1.0

@@ -138,6 +138,69 @@ If the first type of solution is not available, the next solution in the list is
 
 a posteriori solutions
 ^^^^^^^^^^^^^^^^^^^^^^^
+Fit diagnostic flags
+""""""""""""""""""""
+
+Newly evaluated *a posteriori* fits carry an integer ``FITQUAL`` keyword,
+independent of the existing 1--5 ``fit_quality`` classification. Set bits
+identify failed checks; multiple failures are combined by bitwise OR rather
+than recording only the first failure.
+
+.. list-table:: FITQUAL bit values
+   :header-rows: 1
+   :widths: 15 85
+
+   * - Value
+     - Meaning
+   * - 0
+     - All evaluated checks passed.
+   * - 1
+     - Failed the geometry-dependent number-of-matches check.
+   * - 2
+     - Failed the radial-offset check.
+   * - 4
+     - Fit or total RMS exceeded ``MAX_FIT_LIMIT``.
+   * - 8
+     - Failed the inter-image shift-consistency check.
+   * - 16
+     - Cross-matched magnitudes were not correlated.
+   * - 32
+     - Fitting failed.
+   * - 64
+     - No fit information was available (including reference images).
+   * - 128
+     - Fewer matches than the general ``MIN_FIT_MATCHES`` threshold.
+
+Each exposure ``SCI`` header and corresponding headerlet ``SIPWCS`` header
+records the flags for that chip. The exposure and headerlet primary headers
+record the bitwise OR across that exposure's chips. Standalone and embedded
+headerlets both describe the selected/applied solution; additional Gaia EDR3
+headerlets and rejected-fit histories are not saved by this change.
+In exposure science headers, ``FITQUAL`` is placed immediately after ``WCSNAME``.
+The FLC-to-FLT fit-metadata copy preserves the keyword and removes stale
+values when the source has no diagnostics.
+
+With FITQUAL-aware STWCS, these flags also travel with serialized ``HSTWCS``
+objects, alternate WCS keywords (for example ``FITQUALA``), and headerlet
+creation/restoration. STWCS handles metadata transport; DrizzlePac defines
+and computes the diagnostic bits. Older STWCS versions can still receive the
+headers written here but do not preserve ``FITQUAL`` through all WCS operations.
+
+Disabled checks do not set bits. When fitting fails, fit information is
+unavailable, or too few matches trigger an early retry with another catalog,
+checks that cannot be reached are not evaluated. Thus an unset bit does not
+necessarily mean that its check ran. ``FITQUAL`` is stored in each evaluated
+chip's ``fit_info`` and fit-status dictionary so it remains associated with
+that particular solution.
+
+Fit selection and the legacy ``fit_quality`` categories are unchanged.
+Recovering the visit-level category requires the flags across the visit,
+``TOTAL_RMS``, and the configured ``MAX_FIT_RMS`` threshold; an individual
+chip's ``FIT_RMS`` alone is insufficient.
+
+Solution naming
+"""""""""""""""
+
 The *a posteriori* solutions, on the other hand, get determined from measuring sources in each image, finding overlapping sources from an astrometric catalog, identifying and cross-matching image sources with sources from the astrometric catalog and performing a fit to correct the WCS.  These type of solutions can not be determined for all datasets due to a number of reasons, such as lack of sources in the image and/or lack of overlapping sources from an astrometric catalog.  When these solutions can be determined for an observation, they are given a value for the ``WCSNAME`` keyword which follows the convention:
 
   **<Starting WCS>-FIT_<REL|IMG|EVM|SVM>_<Astrometric Catalog>**

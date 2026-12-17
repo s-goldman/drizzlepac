@@ -401,6 +401,11 @@ class HAPProduct:
                                     loglevel=self.log_level,
                                     runfile=log_file,
                                 )
+                                for item, saved_item in zip(
+                                    align_table.imglist,
+                                    align_table.fit_dict[(catalog_item, method_name)],
+                                ):
+                                    saved_item.meta["fit_info"]["FITQUAL"] = item.meta["fit_info"]["FITQUAL"]
 
                                 # Clean up the temporary log file as the contents are captured
                                 try:

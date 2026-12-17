@@ -5,10 +5,44 @@ WCS solutions and skip further alignment.
 import os
 
 import pytest
+from astropy.io import fits
 
 from drizzlepac import runastrodriz, util
 
 ENVVAR_NAME = 'SKIP_APOSTERIORI_IF_VISIT_LEVEL_ALIGNMENT'
+
+
+@pytest.mark.parametrize("flags", [(None, None), (0, 0), (0, 16)])
+def test_copy_fitqual_from_flc_to_flt(tmp_path, flags):
+    source = tmp_path / "test_flc.fits"
+    target = tmp_path / "test_flt.fits"
+    for filename, values in ((source, flags), (target, (255, 255))):
+        primary = fits.PrimaryHDU()
+        primary.header["UPWCSVER"] = "test"
+        primary.header["PYWCSVER"] = "test"
+        if None not in values:
+            primary.header["FITQUAL"] = values[0] | values[1]
+        hdus = [primary]
+        for chip, value in enumerate(values, 1):
+            sci = fits.ImageHDU(name="SCI")
+            sci.header["EXTVER"] = chip
+            sci.header["WCSNAME"] = "TEST"
+            if value is not None:
+                sci.header["FITQUAL"] = (value, "Fit diagnostic flags")
+            hdus.append(sci)
+        fits.HDUList(hdus).writeto(filename)
+
+    runastrodriz._update_wcs_fit_keywords(str(target), str(source))
+
+    with fits.open(target) as copied:
+        for chip, value in enumerate(flags, 1):
+            header = copied["SCI", chip].header
+            assert header.get("FITQUAL") == value
+            if value is not None:
+                assert header.comments["FITQUAL"] == "Fit diagnostic flags"
+                assert header.index("FITQUAL") == header.index("WCSNAME") + 1
+        expected = None if None in flags else flags[0] | flags[1]
+        assert copied[0].header.get("FITQUAL") == expected
 
 
 @pytest.fixture(autouse=True)

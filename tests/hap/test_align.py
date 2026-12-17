@@ -1,8 +1,18 @@
 """ This module runs tests on specific datasets to determine if the datasets can
     be aligned to an astrometric catalog. """
 import sys
+from types import SimpleNamespace
+
+import numpy as np
 import pytest
+from astropy.coordinates import Angle
+from astropy.io import fits
+from astropy.table import Table
+from astropy.wcs import WCS
+from stwcs.wcsutil import HSTWCS, altwcs
+
 from drizzlepac import align as alignimages
+from drizzlepac.haputils import align_utils
 from ci_watson.artifactory_helpers import get_bigdata
 from .base_test import BaseHLATest
 
@@ -12,6 +22,178 @@ log = logutil.create_logger("test_align", level=logutil.logging.INFO, stream=sys
 
 # Nominal acceptable RMS limit for a good solution (IMPROVE THIS)
 RMS_LIMIT = 30.0
+
+
+def _fit_item(nmatches=20, rms=5.0, shift=(0.0, 0.0), status="SUCCESS"):
+    return SimpleNamespace(
+        meta={
+            "name": "test_flt.fits",
+            "filename": "test_flt.fits",
+            "chip": 1,
+            "fit method": "default",
+            "num_ref_catalog": 100,
+            "fit_info": {
+                "status": status,
+                "fitgeom": "rscale",
+                "ref_mag": np.arange(nmatches),
+                "FIT_RMS": rms,
+                "TOTAL_RMS": rms,
+                "shift": shift,
+                "FITQUAL": 255,
+            },
+        },
+        wcs=SimpleNamespace(pscale=0.05),
+    )
+
+
+def _quality_parameters(consistency=False):
+    return {
+        "general": {"MIN_FIT_MATCHES": 3},
+        "run_align": {
+            "mosaic_fitgeom_list": {"rscale": 10},
+            "mosaic_relgeom_list": {"rscale": 10},
+        },
+        "determine_fit_quality": {
+            "do_consistency_check": consistency,
+            "MAX_FIT_RMS": 10,
+            "MAX_FIT_LIMIT": 150,
+            "MAS_TO_ARCSEC": 1000,
+        },
+    }
+
+
+@pytest.mark.parametrize(
+    "nmatches,rms,shift,status,correlated,catalogs_remaining,expected,quality",
+    [
+        (20, 5, (0, 0), "SUCCESS", True, False, 0, 1),
+        (5, 5, (0, 0), "SUCCESS", False, False, 16, 2),
+        (20, 10, (0, 0), "SUCCESS", True, False, 0, 3),
+        (5, 10, (0, 0), "SUCCESS", False, False, 16, 4),
+        (5, 0.1, (0, 0), "SUCCESS", True, False, 1, 5),
+        (20, 5, (400, 0), "SUCCESS", True, False, 2, 5),
+        (20, 200, (0, 0), "SUCCESS", True, False, 4, 5),
+        (2, 5, (0, 0), "SUCCESS", True, False, 128, 5),
+        (2, 5, (0, 0), "SUCCESS", True, True, 128, 5),
+        (0, 5, (0, 0), "FAILED: no matches", True, False, 32, 5),
+        (20, 5, (0, 0), "REFERENCE", True, False, 64, 5),
+        (1, 200, (400, 0), "SUCCESS", False, False, 151, 5),
+    ],
+)
+def test_fitqual_checks(
+    monkeypatch, nmatches, rms, shift, status, correlated,
+    catalogs_remaining, expected, quality,
+):
+    item = _fit_item(nmatches, rms, shift, status)
+    monkeypatch.setattr(alignimages.amutils, "check_mag_corr", lambda items: [correlated])
+    table = Table({"imageName": ["test_flt.fits"], "status": [0], "processMsg": [" " * 80]})
+
+    result = alignimages.determine_fit_quality(
+        [item], table, catalogs_remaining, _quality_parameters(),
+        print_fit_parameters=False,
+    )
+
+    assert item.meta["fit_info"]["FITQUAL"] == expected
+    assert result[4]["test_flt.fits,1"]["FITQUAL"] == expected
+    assert result[2] == quality
+
+
+@pytest.mark.parametrize("consistency,expected,quality", [(True, 8, 5), (False, 0, 1)])
+def test_fitqual_consistency(consistency, expected, quality):
+    items = [_fit_item(), _fit_item(shift=(1, 0))]
+    items[1].meta["chip"] = 2
+    table = Table({"imageName": ["test_flt.fits"], "status": [0], "processMsg": [" " * 80]})
+
+    result = alignimages.determine_fit_quality(
+        items, table, False, _quality_parameters(consistency),
+        print_fit_parameters=False,
+    )
+
+    assert [item.meta["fit_info"]["FITQUAL"] for item in items] == [expected, expected]
+    assert result[2] == quality
+
+
+def test_fitqual_missing_fit_information():
+    item = _fit_item()
+    del item.meta["fit_info"]["FIT_RMS"]
+    table = Table({"imageName": ["test_flt.fits"], "status": [0], "processMsg": [" " * 80]})
+
+    result = alignimages.determine_fit_quality(
+        [item], table, False, _quality_parameters(), print_fit_parameters=False,
+    )
+
+    assert item.meta["fit_info"]["FITQUAL"] == 64
+    assert result[2] == 5
+
+
+@pytest.mark.parametrize("flags", [(0,), (16,), (0, 16), (1, 16)])
+def test_fitqual_written_to_exposure_and_headerlet(tmp_path, monkeypatch, flags):
+    monkeypatch.chdir(tmp_path)
+    image = "test_flt.fits"
+    output = "test_flt_hlet.fits"
+    primary = fits.PrimaryHDU()
+    primary.header["ROOTNAME"] = "test"
+    primary.header["INSTRUME"] = "ACS"
+    primary.header["DETECTOR"] = "WFC"
+    primary.header["IDCTAB"] = "N/A"
+    primary.header["FITQUAL"] = 255
+    hdus = [primary]
+    for chip in range(1, len(flags) + 1):
+        wcs = WCS(naxis=2)
+        wcs.wcs.crpix = [5, 5]
+        wcs.wcs.crval = [10, 20]
+        wcs.wcs.cd = np.diag([-0.05 / 3600, 0.05 / 3600])
+        wcs.wcs.ctype = ["RA---TAN", "DEC--TAN"]
+        sci = fits.ImageHDU(
+            np.zeros((10, 10)), header=altwcs.pc2cd(wcs.to_header()), name="SCI",
+        )
+        sci.header["EXTVER"] = chip
+        sci.header["WCSNAME"] = "TEST"
+        sci.header["ORIENTAT"] = 0.0
+        sci.header["FITQUAL"] = 255
+        hdus.append(sci)
+    fits.HDUList(hdus).writeto(image)
+
+    items = []
+    for chip, flag in enumerate(flags, 1):
+        item = _fit_item()
+        item.meta.update(filename=image, chip=chip)
+        item.meta["fit_info"].update({
+            "FITQUAL": flag,
+            "catalog": "GAIAeDR3",
+            "RMS_RA": Angle(1, unit="mas"),
+            "RMS_DEC": Angle(1, unit="mas"),
+            "rot": (0, 0),
+            "<scale>": 1,
+            "skew": 0,
+        })
+        item.wcs = HSTWCS(image, ext=("SCI", chip))
+        item.wcs.wcs.crval[0] += chip / 3600
+        items.append(item)
+
+    result = align_utils.update_image_wcs_info(items, {image: output})
+
+    assert result == {image: output}
+    expected = int(np.bitwise_or.reduce(flags))
+    with fits.open(image) as exposure, fits.open(output) as hlet:
+        assert exposure[0].header["FITQUAL"] == hlet[0].header["FITQUAL"] == expected
+        embedded = [hdu for hdu in exposure if hdu.name == "HDRLET"]
+        assert len(embedded) == 1
+        attached = embedded[0].headerlet
+        assert attached[0].header["FITQUAL"] == expected
+        for chip, flag in enumerate(flags, 1):
+            assert exposure["SCI", chip].header["FITQUAL"] == flag
+            assert exposure["SCI", chip].header.index("FITQUAL") == (
+                exposure["SCI", chip].header.index("WCSNAME") + 1
+            )
+            assert items[chip - 1].wcs.fitqual == flag
+            assert hlet["SIPWCS", chip].header["FITQUAL"] == flag
+            assert attached["SIPWCS", chip].header["FITQUAL"] == flag
+            assert hlet["SIPWCS", chip].header["CRVAL1"] == pytest.approx(
+                items[chip - 1].wcs.wcs.crval[0], abs=1e-12, rel=0,
+            )
+            assert attached["SIPWCS", chip].header["CRVAL1"] == pytest.approx(
+                items[chip - 1].wcs.wcs.crval[0], abs=1e-12, rel=0,
+            )
 
 
 @pytest.mark.bigdata

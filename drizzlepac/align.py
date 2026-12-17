@@ -408,6 +408,9 @@ def perform_align(
                             ]
                             table_fit[imglist_ctr].meta["fit method"] = algorithm_name
                             table_fit[imglist_ctr].meta["fit quality"] = fit_quality
+                            table_fit[imglist_ctr].meta["fit_info"]["FITQUAL"] = (
+                                alignment_table.imglist[imglist_ctr].meta["fit_info"]["FITQUAL"]
+                            )
 
                         # populate fit_info_dict
                         fit_info_dict[
@@ -665,6 +668,9 @@ def determine_fit_quality(
             * number of matched sources (int)
             * fit compromised status (Boolean)
             * reason fit is considered 'compromised' (only populated if "compromised" field is "True")
+            * FITQUAL diagnostic bitmask of all evaluated failures, also stored in
+              each chip's 'fit_info'. Bit definitions are in
+              `drizzlepac.haputils.align_utils.FitQual`.
     """
 
     max_rms_val = 1e9
@@ -700,6 +706,7 @@ def determine_fit_quality(
         image_name = item.meta["name"]
         chip_num = item.meta["chip"]
         fit_info = item.meta["fit_info"]
+        fit_info["FITQUAL"] = 0
         fitgeom = fit_info["fitgeom"] if "fitgeom" in fit_info else "rscale"
 
         log.debug("\n{}\n".format("-" * 40))
@@ -715,16 +722,21 @@ def determine_fit_quality(
             "num_matches": num_xmatches,
             "compromised": False,
             "reason": "",
+            "FITQUAL": 0,
         }
 
         # Handle fitting failures (no matches found or any other failure in fit)
         if fit_info["status"].startswith("FAILED"):
+            fit_info["FITQUAL"] = int(align_utils.FitQual.FIT_FAILED)
+            fit_status_dict[dict_key]["FITQUAL"] = fit_info["FITQUAL"]
             log.warning(
                 "Alignment FAILED for {} - no processing done.".format(image_name)
             )
             overall_valid = False
             continue
         if fit_info["status"].startswith("REFERENCE") or "FIT_RMS" not in fit_info:
+            fit_info["FITQUAL"] = int(align_utils.FitQual.NO_FIT_INFO)
+            fit_status_dict[dict_key]["FITQUAL"] = fit_info["FITQUAL"]
             # No fit information available for reference image
             fit_status_dict[dict_key]["valid"] = False
             fit_status_dict[dict_key]["compromised"] = True
@@ -741,6 +753,8 @@ def determine_fit_quality(
         fit_status_dict[dict_key]["max_rms"] = max_rms_val
         fit_status_dict[dict_key]["num_matches"] = num_xmatches
         if num_xmatches < align_pars["general"]["MIN_FIT_MATCHES"]:
+            fit_info["FITQUAL"] |= int(align_utils.FitQual.BELOW_MIN_FIT_MATCHES)
+            fit_status_dict[dict_key]["FITQUAL"] = fit_info["FITQUAL"]
             overall_valid = False
             if catalogs_remaining:
                 log.warning(
@@ -812,6 +826,17 @@ def determine_fit_quality(
             ):  # \
                 # or rms_ratio > MAX_RMS_RATIO:
                 consistency_check = False
+
+        for check, flag in (
+            (nmatches_check, align_utils.FitQual.TOO_FEW_MATCHES),
+            (radial_offset_check, align_utils.FitQual.LARGE_RADIAL_OFFSET),
+            (large_rms_check, align_utils.FitQual.LARGE_RMS),
+            (consistency_check, align_utils.FitQual.INCONSISTENT_SHIFTS),
+            (cross_match_check, align_utils.FitQual.MAGNITUDES_NOT_CORRELATED),
+        ):
+            if not check:
+                fit_info["FITQUAL"] |= int(flag)
+        fit_status_dict[dict_key]["FITQUAL"] = fit_info["FITQUAL"]
 
         # Decide if fit solutions are valid based on checks
         if not consistency_check:  # Failed consistency check

@@ -1894,7 +1894,7 @@ def confirm_aposteriori_hdrlets(filename):
 
 
 def _update_wcs_fit_keywords(fltfile, flcfile):
-    """Update the header of the FLT file with the a posteriori fit results"""
+    """Copy a posteriori fit results, including optional FITQUAL, from FLC to FLT."""
     fit_kws_sci = [('RMS_RA', -1.0), ('RMS_DEC', -1.0),
                    ('CRDER1', -1.0), ('CRDER2', -1.0),
                    ('NMATCHES', 0), ('FITGEOM', 'N/A'),
@@ -1929,6 +1929,15 @@ def _update_wcs_fit_keywords(fltfile, flcfile):
             # EXPTIME=0 or other condition
             src_val = src_hdr[kw[0]] if kw[0] in src_hdr else kw[1]
             hdulist[sci_extn].header.set(kw[0], value=src_val, after='WCSNAME')
+
+    for ext in [0] + [('SCI', n) for n in range(1, num_sci_ext + 1)]:
+        src_hdr = hdulist_flc[ext].header
+        dest_hdr = hdulist[ext].header
+        if 'FITQUAL' in src_hdr:
+            dest_hdr.set('FITQUAL', src_hdr['FITQUAL'], src_hdr.comments['FITQUAL'],
+                         after='WCSNAME' if 'WCSNAME' in dest_hdr else None)
+        elif 'FITQUAL' in dest_hdr:
+            del dest_hdr['FITQUAL']
 
     hdulist.flush()
     hdulist.close()
